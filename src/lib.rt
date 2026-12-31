@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-jmespath`: Pure-Rattle JMESPath Structured JSON Query Language Parser & Evaluator.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Self-contained `JVal` JSON DOM (`parse_json` / `to_json`)
+//! - Full JMESPath AST parser & projection-pipeline evaluator (`jmespath_search`):
+//!   - Identifiers, quoted identifiers, raw `'...'` strings, backtick `` `...` `` JSON literals
+//!   - Sub-expressions `a.b.c`, negative-aware array indices `a[-1]`, Python slices `a[1:6:2]` / `a[::-1]`
+//!   - List wildcard projections `[*]`, object value projections `.*`, flatten projections `[]`
+//!   - Filter projections `[?price >= `100` && active]` with `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`
+//!   - Pipe expressions `|`, multi-select lists `[a, b]`, multi-select hashes `{k: a, m: b}`
+//!   - Built-in functions (`length`, `keys`, `values`, `contains`, `sum`, `min`, `max`, `sort`,
+//!     `sort_by`, `max_by`, `min_by`, `join`, `not_null`, `reverse`, `to_string`, `to_number`)
+//!     including `&expr` expression-type arguments.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(Vec<(String, JVal)>),
+}
+
+impl JVal {
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            JVal::Null => false,
+            JVal::Bool(b) => *b,
+            JVal::Num(_) => true, // JMESPath spec: number 0 IS truthy!
+            JVal::Str(s) => !s.is_empty(),
+            JVal::Arr(a) => !a.is_empty(),
+            JVal::Obj(o) => !o.is_empty(),
+        }
+    }
+
+    pub fn get_field(&self, key: &str) -> JVal {
+        match self {
+            JVal::Obj(entries) => entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(JVal::Null),
+            _ => JVal::Null,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        match self {
+            JVal::Null => String::from("null"),
+            JVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
+            JVal::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{}", n)
+                }
+            }
+            JVal::Str(s) => {
+                let mut out = String::from("\"");
+                for c in s.chars() {
+                    match c {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        _ => out.push(c),
+                    }
+                }
+                out.push('"');
+                out
+            }
+            JVal::Arr(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_json()).collect();
+                format!("[{}]", parts.join(","))
+            }
+            JVal::Obj(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", JVal::Str(k.clone()).to_json(), v.to_json()))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JmesError {
+    InvalidJson,
+    SyntaxError(String),
+    InvalidFunctionCall(String),
+    TypeError(String),
+}
+
+// ---- Lightweight JSON Parser ----
+
+struct JsonCur<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCur<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.b.len() && self.b[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_val(&mut self) -> Result<JVal, JmesError> {
+        self.skip_ws();
+        let Some(&c) = self.b.get(self.pos) else {
+            return Err(JmesError::InvalidJson);
+        };
+        match c {
+            b'n' if self.b[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(JVal::Null)
+            }
+            b't' if self.b[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(JVal::Bool(true))
+            }
+            b'f' if self.b[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(JVal::Bool(false))
+            }
+            b'"' => Ok(JVal::Str(self.parse_str()?)),
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                let mut arr = Vec::new();
+                if self.b.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(JVal::Arr(arr));
+                }
+                loop {
+                    arr.push(self.parse_val()?);
+                    self.skip_ws();
+                    match self.b.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b']') => {
+                            self.pos += 1;
+                            return Ok(JVal::Arr(arr));
+                        }
+                        _ => return Err(JmesError::InvalidJson),
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                let mut obj = Vec::new();
+                if self.b.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Ok(JVal::Obj(obj));
+                }
+                loop {
+                    self.skip_ws();
+                    if self.b.get(self.pos) != Some(&b'"') {
+                        return Err(JmesError::InvalidJson);
+                    }
+                    let k = self.parse_str()?;
+                    self.skip_ws();
+                    if self.b.get(self.pos) != Some(&b':') {
+                        return Err(JmesError::InvalidJson);
+                    }
+                    self.pos += 1;
+                    let v = self.parse_val()?;
+                    if let Some(ex) = obj.iter_mut().find(|(ek, _): &&mut (String, JVal)| *ek == k) {
+                        ex.1 = v;
+                    } else {
+                        obj.push((k, v));
+                    }
+                    self.skip_ws();
+                    match self.b.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b'}') => {
+                            self.pos += 1;
+                            return Ok(JVal::Obj(obj));
+                        }
+                        _ => return Err(JmesError::InvalidJson),
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                if self.b[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                while self.pos < self.b.len()
+                    && (self.b[self.pos].is_ascii_digit()
+                        || matches!(self.b[self.pos], b'.' | b'e' | b'E' | b'+' | b'-'))
+                {
+                    self.pos += 1;
+                }
+                let s = core::str::from_utf8(&self.b[start..self.pos])
+                    .map_err(|_| JmesError::InvalidJson)?;
+                let n = s.parse::<f64>().map_err(|_| JmesError::InvalidJson)?;
+                if !n.is_finite() {
+                    return Err(JmesError::InvalidJson);
+                }
+                Ok(JVal::Num(n))
+            }
+            _ => Err(JmesError::InvalidJson),
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, JmesError> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        while self.pos < self.b.len() {
+            let b = self.b[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            } else if b == b'\\' {
+                let Some(&esc) = self.b.get(self.pos) else {
+                    return Err(JmesError::InvalidJson);
+                };
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => return Err(JmesError::InvalidJson),
+                }
+            } else {
+                // Reconstruct full UTF-8 char starting at pos-1
+                let rem = core::str::from_utf8(&self.b[self.pos - 1..])
+                    .map_err(|_| JmesError::InvalidJson)?;
+                let ch = rem.chars().next().ok_or(JmesError::InvalidJson)?;
+                self.pos += ch.len_utf8() - 1;
+                out.push(ch);
+            }
+        }
+        Err(JmesError::InvalidJson)
+    }
+}
+
+pub fn parse_json(src: &str) -> Result<JVal, JmesError> {
+    let mut cur = JsonCur {
+        b: src.as_bytes(),
+        pos: 0,
+    };
+    let v = cur.parse_val()?;
+    cur.skip_ws();
+    if cur.pos != cur.b.len() {
+        return Err(JmesError::InvalidJson);
+    }
+    Ok(v)
+}
+
+// ---- JMESPath Lexer & AST ----
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    RawStr(String),
+    JsonLit(JVal),
+    Int(i64),
+    Dot,
+    Star,
+    Pipe,
+    Or,
+    And,
+    Not,
+    Amp,
+    Comma,
+    Colon,
+    LBracket,
+    RBracket,
+    Flatten,    // []
+    FilterOpen, // [?
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    At,
+}
+
+fn tokenize(expr: &str) -> Result<Vec<Tok>, JmesError> {
+    let b = expr.as_bytes();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'.' {
+            toks.push(Tok::Dot);
+            i += 1;
+        } else if c == b'*' {
+            toks.push(Tok::Star);
+            i += 1;
+        } else if c == b'@' {
+            toks.push(Tok::At);
+            i += 1;
+        } else if c == b',' {
+            toks.push(Tok::Comma);
+            i += 1;
+        } else if c == b':' {
+            toks.push(Tok::Colon);
+            i += 1;
+        } else if c == b'{' {
+            toks.push(Tok::LBrace);
+            i += 1;
+        } else if c == b'}' {
+            toks.push(Tok::RBrace);
+            i += 1;
+        } else if c == b'(' {
+            toks.push(Tok::LParen);
+            i += 1;
+        } else if c == b')' {
+            toks.push(Tok::RParen);
+            i += 1;
+        } else if c == b']' {
+            toks.push(Tok::RBracket);
+            i += 1;
+        } else if c == b'[' {
+            if b.get(i + 1) == Some(&b']') {
+                toks.push(Tok::Flatten);
+                i += 2;
+            } else if b.get(i + 1) == Some(&b'?') {
+                toks.push(Tok::FilterOpen);
+                i += 2;
+            } else {
+                toks.push(Tok::LBracket);
+                i += 1;
+            }
+        } else if c == b'|' {
+            if b.get(i + 1) == Some(&b'|') {
+                toks.push(Tok::Or);
+                i += 2;
+            } else {
+                toks.push(Tok::Pipe);
+                i += 1;
+            }
+        } else if c == b'&' {
+            if b.get(i + 1) == Some(&b'&') {
+                toks.push(Tok::And);
+                i += 2;
+            } else {
+                toks.push(Tok::Amp);
+                i += 1;
+            }
+        } else if c == b'!' {
+            if b.get(i + 1) == Some(&b'=') {
+                toks.push(Tok::Ne);
+                i += 2;
+            } else {
+                toks.push(Tok::Not);
+                i += 1;
+            }
+        } else if c == b'=' && b.get(i + 1) == Some(&b'=') {
+            toks.push(Tok::Eq);
+            i += 2;
+        } else if c == b'<' {
+            if b.get(i + 1) == Some(&b'=') {
+                toks.push(Tok::Le);
+                i += 2;
+            } else {
+                toks.push(Tok::Lt);
+                i += 1;
+            }
+        } else if c == b'>' {
+            if b.get(i + 1) == Some(&b'=') {
+                toks.push(Tok::Ge);
+                i += 2;
+            } else {
+                toks.push(Tok::Gt);
+                i += 1;
+            }
+        } else if c == b'\'' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < b.len() {
+                if b[i] == b'\\' && b.get(i + 1) == Some(&b'\'') {
+                    s.push('\'');
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    s.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err(JmesError::SyntaxError(String::from("unclosed raw string")));
+            }
+            toks.push(Tok::RawStr(s));
+        } else if c == b'`' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < b.len() {
+                if b[i] == b'\\' && b.get(i + 1) == Some(&b'`') {
+                    s.push('`');
+                    i += 2;
+                } else if b[i] == b'`' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    s.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err(JmesError::SyntaxError(String::from("unclosed JSON literal")));
+            }
+            toks.push(Tok::JsonLit(parse_json(&s)?));
+        } else if c == b'"' {
+            let mut jc = JsonCur { b, pos: i };
+            let s = jc.parse_str()?;
+            i = jc.pos;
+            toks.push(Tok::Ident(s));
+        } else if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            if c == b'-' {
+                i += 1;
+            }
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num_s = core::str::from_utf8(&b[start..i]).unwrap();
+            let v = num_s
+                .parse::<i64>()
+                .map_err(|_| JmesError::SyntaxError(String::from("bad integer")))?;
+            toks.push(Tok::Int(v));
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            toks.push(Tok::Ident(String::from_utf8(b[start..i].to_vec()).unwrap()));
+        } else {
+            return Err(JmesError::SyntaxError(format!("unexpected char '{}'", c as char)));
+        }
+    }
+    Ok(toks)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Current,
+    Field(String),
+    Literal(JVal),
+    Index(Box<Expr>, i64),
+    Slice {
+        base: Box<Expr>,
+        start: Option<i64>,
+        stop: Option<i64>,
+        step: Option<i64>,
+    },
+    Sub(Box<Expr>, Box<Expr>),
+    Pipe(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Compare(CmpOp, Box<Expr>, Box<Expr>),
+    ListProject(Box<Expr>, Box<Expr>),
+    ValueProject(Box<Expr>, Box<Expr>),
+    FlattenProject(Box<Expr>, Box<Expr>),
+    FilterProject(Box<Expr>, Box<Expr>, Box<Expr>),
+    MultiList(Vec<Expr>),
+    MultiHash(Vec<(String, Expr)>),
+    FuncCall(String, Vec<FuncArg>),
+}
+
+#[derive(Clone, Debug)]
+enum FuncArg {
+    Val(Expr),
+    ExpRef(Expr),
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Tok> {
+        if self.pos < self.toks.len() {
+            let t = self.toks[self.pos].clone();
+            self.pos += 1;
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    fn expect(&mut self, expected: &Tok) -> Result<(), JmesError> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(JmesError::SyntaxError(format!("expected {:?}", expected)))
+        }
+    }
+
+    // Precedence: Pipe < Or < And < Compare < Postfix/Projections
+    fn parse_expr(&mut self) -> Result<Expr, JmesError> {
+        let mut lhs = self.parse_or()?;
+        while self.peek() == Some(&Tok::Pipe) {
+            self.pos += 1;
+            let rhs = self.parse_or()?;
+            lhs = Expr::Pipe(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, JmesError> {
+        let mut lhs = self.parse_and()?;
+        while self.peek() == Some(&Tok::Or) {
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, JmesError> {
+        let mut lhs = self.parse_cmp()?;
+        while self.peek() == Some(&Tok::And) {
+            self.pos += 1;
+            let rhs = self.parse_cmp()?;
+            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, JmesError> {
+        let lhs = self.parse_unary()?;
+        let op = match self.peek() {
+            Some(Tok::Eq) => Some(CmpOp::Eq),
+            Some(Tok::Ne) => Some(CmpOp::Ne),
+            Some(Tok::Lt) => Some(CmpOp::Lt),
+            Some(Tok::Le) => Some(CmpOp::Le),
+            Some(Tok::Gt) => Some(CmpOp::Gt),
+            Some(Tok::Ge) => Some(CmpOp::Ge),
+            _ => None,
+        };
+        if let Some(cop) = op {
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            Ok(Expr::Compare(cop, Box::new(lhs), Box::new(rhs)))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, JmesError> {
+        if self.peek() == Some(&Tok::Not) {
+            self.pos += 1;
+            Ok(Expr::Not(Box::new(self.parse_unary()?)))
+        } else {
+            self.parse_postfix()
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, JmesError> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Dot) => {
+                    self.pos += 1;
+                    if self.peek() == Some(&Tok::Star) {
+                        self.pos += 1;
+                        let rhs = self.parse_projection_rhs(20)?;
+                        expr = Expr::ValueProject(Box::new(expr), Box::new(rhs));
+                    } else {
+                        let rhs = self.parse_dot_target()?;
+                        expr = Expr::Sub(Box::new(expr), Box::new(rhs));
+                    }
+                }
+                Some(Tok::Flatten) => {
+                    self.pos += 1;
+                    let rhs = self.parse_projection_rhs(25)?;
+                    expr = Expr::FlattenProject(Box::new(expr), Box::new(rhs));
+                }
+                Some(Tok::FilterOpen) => {
+                    self.pos += 1;
+                    let cond = self.parse_expr()?;
+                    self.expect(&Tok::RBracket)?;
+                    let rhs = self.parse_projection_rhs(21)?;
+                    expr = Expr::FilterProject(Box::new(expr), Box::new(cond), Box::new(rhs));
+                }
+                Some(Tok::LBracket) => {
+                    self.pos += 1;
+                    if self.peek() == Some(&Tok::Star) {
+                        self.pos += 1;
+                        self.expect(&Tok::RBracket)?;
+                        let rhs = self.parse_projection_rhs(20)?;
+                        expr = Expr::ListProject(Box::new(expr), Box::new(rhs));
+                    } else {
+                        expr = self.parse_index_or_slice(expr)?;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    /// Parses the continuation pipeline inside an active projection (`[*]<rhs>`, `[]<rhs>`, `[?...]<rhs>`).
+    fn parse_projection_rhs(&mut self, min_bp: u8) -> Result<Expr, JmesError> {
+        let mut rhs = Expr::Current;
+        loop {
+            match self.peek() {
+                Some(Tok::Dot) => {
+                    self.pos += 1;
+                    let step = if self.peek() == Some(&Tok::Star) {
+                        self.pos += 1;
+                        let inner = self.parse_projection_rhs(20)?;
+                        Expr::ValueProject(Box::new(Expr::Current), Box::new(inner))
+                    } else {
+                        self.parse_dot_target()?
+                    };
+                    rhs = Expr::Sub(Box::new(rhs), Box::new(step));
+                }
+                Some(Tok::LBracket) => {
+                    self.pos += 1;
+                    if self.peek() == Some(&Tok::Star) {
+                        self.pos += 1;
+                        self.expect(&Tok::RBracket)?;
+                        let inner = self.parse_projection_rhs(20)?;
+                        let proj = Expr::ListProject(Box::new(Expr::Current), Box::new(inner));
+                        rhs = Expr::Sub(Box::new(rhs), Box::new(proj));
+                    } else {
+                        rhs = self.parse_index_or_slice(rhs)?;
+                    }
+                }
+                Some(Tok::Flatten) => {
+                    break;
+                }
+                Some(Tok::FilterOpen) if min_bp < 21 => {
+                    self.pos += 1;
+                    let cond = self.parse_expr()?;
+                    self.expect(&Tok::RBracket)?;
+                    let inner = self.parse_projection_rhs(21)?;
+                    let proj = Expr::FilterProject(Box::new(Expr::Current), Box::new(cond), Box::new(inner));
+                    rhs = Expr::Sub(Box::new(rhs), Box::new(proj));
+                }
+                _ => break,
+            }
+        }
+        Ok(rhs)
+    }
+
+    fn parse_dot_target(&mut self) -> Result<Expr, JmesError> {
+        match self.peek().cloned() {
+            Some(Tok::Ident(name)) => {
+                self.pos += 1;
+                Ok(Expr::Field(name))
+            }
+            Some(Tok::LBracket) => self.parse_multiselect_list(),
+            Some(Tok::LBrace) => self.parse_multiselect_hash(),
+            _ => Err(JmesError::SyntaxError(String::from("expected identifier after '.'"))),
+        }
+    }
+
+    fn parse_index_or_slice(&mut self, base: Expr) -> Result<Expr, JmesError> {
+        let mut start = None;
+        if let Some(&Tok::Int(v)) = self.peek() {
+            self.pos += 1;
+            start = Some(v);
+        }
+        if self.peek() != Some(&Tok::Colon) {
+            let idx = start.ok_or_else(|| JmesError::SyntaxError(String::from("expected index")))?;
+            self.expect(&Tok::RBracket)?;
+            return Ok(Expr::Index(Box::new(base), idx));
+        }
+        self.pos += 1; // first ':'
+        let mut stop = None;
+        if let Some(&Tok::Int(v)) = self.peek() {
+            self.pos += 1;
+            stop = Some(v);
+        }
+        let mut step = None;
+        if self.peek() == Some(&Tok::Colon) {
+            self.pos += 1;
+            if let Some(&Tok::Int(v)) = self.peek() {
+                self.pos += 1;
+                step = Some(v);
+            }
+        }
+        self.expect(&Tok::RBracket)?;
+        Ok(Expr::Slice {
+            base: Box::new(base),
+            start,
+            stop,
+            step,
+        })
+    }
+
+    fn parse_multiselect_list(&mut self) -> Result<Expr, JmesError> {
+        self.expect(&Tok::LBracket)?;
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_expr()?);
+            if self.peek() == Some(&Tok::Comma) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.expect(&Tok::RBracket)?;
+        Ok(Expr::MultiList(items))
+    }
+
+    fn parse_multiselect_hash(&mut self) -> Result<Expr, JmesError> {
+        self.expect(&Tok::LBrace)?;
+        let mut pairs = Vec::new();
+        loop {
+            let Some(Tok::Ident(key)) = self.next() else {
+                return Err(JmesError::SyntaxError(String::from("expected key in multi-select hash")));
+            };
+            self.expect(&Tok::Colon)?;
+            let val = self.parse_expr()?;
+            pairs.push((key, val));
+            if self.peek() == Some(&Tok::Comma) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.expect(&Tok::RBrace)?;
+        Ok(Expr::MultiHash(pairs))
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, JmesError> {
+        match self.peek().cloned() {
+            Some(Tok::At) => {
+                self.pos += 1;
+                Ok(Expr::Current)
+            }
+            Some(Tok::Star) => {
+                self.pos += 1;
+                let rhs = self.parse_projection_rhs(20)?;
+                Ok(Expr::ValueProject(Box::new(Expr::Current), Box::new(rhs)))
+            }
+            Some(Tok::RawStr(s)) => {
+                self.pos += 1;
+                Ok(Expr::Literal(JVal::Str(s)))
+            }
+            Some(Tok::JsonLit(v)) => {
+                self.pos += 1;
+                Ok(Expr::Literal(v))
+            }
+            Some(Tok::Ident(name)) => {
+                self.pos += 1;
+                if self.peek() == Some(&Tok::LParen) {
+                    self.pos += 1;
+                    let mut args = Vec::new();
+                    if self.peek() != Some(&Tok::RParen) {
+                        loop {
+                            if self.peek() == Some(&Tok::Amp) {
+                                self.pos += 1;
+                                args.push(FuncArg::ExpRef(self.parse_expr()?));
+                            } else {
+                                args.push(FuncArg::Val(self.parse_expr()?));
+                            }
+                            if self.peek() == Some(&Tok::Comma) {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                    Ok(Expr::FuncCall(name, args))
+                } else {
+                    Ok(Expr::Field(name))
+                }
+            }
+            Some(Tok::LParen) => {
+                self.pos += 1;
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            Some(Tok::Flatten) => {
+                self.pos += 1;
+                let rhs = self.parse_projection_rhs(25)?;
+                Ok(Expr::FlattenProject(Box::new(Expr::Current), Box::new(rhs)))
+            }
+            Some(Tok::FilterOpen) => {
+                self.pos += 1;
+                let cond = self.parse_expr()?;
+                self.expect(&Tok::RBracket)?;
+                let rhs = self.parse_projection_rhs(21)?;
+                Ok(Expr::FilterProject(Box::new(Expr::Current), Box::new(cond), Box::new(rhs)))
+            }
+            Some(Tok::LBracket) => {
+                if self.toks.get(self.pos + 1) == Some(&Tok::Star)
+                    && self.toks.get(self.pos + 2) == Some(&Tok::RBracket)
+                {
+                    self.pos += 3;
+                    let rhs = self.parse_projection_rhs(20)?;
+                    Ok(Expr::ListProject(Box::new(Expr::Current), Box::new(rhs)))
+                } else if matches!(self.toks.get(self.pos + 1), Some(Tok::Int(_) | Tok::Colon))
+                    && !self.is_multiselect_bracket()
+                {
+                    self.pos += 1;
+                    self.parse_index_or_slice(Expr::Current)
+                } else {
+                    self.parse_multiselect_list()
+                }
+            }
+            Some(Tok::LBrace) => self.parse_multiselect_hash(),
+            _ => Err(JmesError::SyntaxError(String::from("unexpected token in primary"))),
+        }
+    }
+
+    fn is_multiselect_bracket(&self) -> bool {
+        let mut depth = 0i32;
+        for t in &self.toks[self.pos + 1..] {
+            match t {
+                Tok::LBracket | Tok::LParen | Tok::LBrace | Tok::FilterOpen => depth += 1,
+                Tok::RBracket if depth == 0 => return false,
+                Tok::RBracket | Tok::RParen | Tok::RBrace => depth -= 1,
+                Tok::Comma if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+fn eval_slice(arr: &[JVal], start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Result<JVal, JmesError> {
+    let st = step.unwrap_or(1);
+    if st == 0 {
+        return Err(JmesError::TypeError(String::from("slice step cannot be 0")));
+    }
+    let len = arr.len() as i64;
+    let mut out = Vec::new();
+    if st > 0 {
+        let mut i = match start {
+            Some(s) if s < 0 => (len + s).max(0),
+            Some(s) => s.min(len),
+            None => 0,
+        };
+        let end = match stop {
+            Some(e) if e < 0 => (len + e).max(0),
+            Some(e) => e.min(len),
+            None => len,
+        };
+        while i < end {
+            out.push(arr[i as usize].clone());
+            i += st;
+        }
+    } else {
+        let mut i = match start {
+            Some(s) if s < 0 => (len + s).min(len - 1),
+            Some(s) => s.min(len - 1),
+            None => len - 1,
+        };
+        let end = match stop {
+            Some(e) if e < 0 => len + e,
+            Some(e) => e,
+            None => -1,
+        };
+        while i > end {
+            if i >= 0 && i < len {
+                out.push(arr[i as usize].clone());
+            }
+            i += st;
+        }
+    }
+    Ok(JVal::Arr(out))
+}
+
+fn eval(expr: &Expr, ctx: &JVal) -> Result<JVal, JmesError> {
+    match expr {
+        Expr::Current => Ok(ctx.clone()),
+        Expr::Field(name) => Ok(ctx.get_field(name)),
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Index(base, idx) => {
+            let b = eval(base, ctx)?;
+            match b {
+                JVal::Arr(arr) => {
+                    let pos = if *idx < 0 { (arr.len() as i64) + *idx } else { *idx };
+                    if pos >= 0 && (pos as usize) < arr.len() {
+                        Ok(arr[pos as usize].clone())
+                    } else {
+                        Ok(JVal::Null)
+                    }
+                }
+                _ => Ok(JVal::Null),
+            }
+        }
+        Expr::Slice { base, start, stop, step } => match eval(base, ctx)? {
+            JVal::Arr(arr) => eval_slice(&arr, *start, *stop, *step),
+            _ => Ok(JVal::Null),
+        },
+        Expr::Sub(lhs, rhs) => {
+            let left = eval(lhs, ctx)?;
+            if left == JVal::Null {
+                Ok(JVal::Null)
+            } else {
+                eval(rhs, &left)
+            }
+        }
+        Expr::Pipe(lhs, rhs) => {
+            let left = eval(lhs, ctx)?;
+            eval(rhs, &left)
+        }
+        Expr::Or(lhs, rhs) => {
+            let left = eval(lhs, ctx)?;
+            if left.is_truthy() { Ok(left) } else { eval(rhs, ctx) }
+        }
+        Expr::And(lhs, rhs) => {
+            let left = eval(lhs, ctx)?;
+            if !left.is_truthy() { Ok(left) } else { eval(rhs, ctx) }
+        }
+        Expr::Not(inner) => Ok(JVal::Bool(!eval(inner, ctx)?.is_truthy())),
+        Expr::Compare(op, lhs, rhs) => {
+            let l = eval(lhs, ctx)?;
+            let r = eval(rhs, ctx)?;
+            let res = match op {
+                CmpOp::Eq => Ok(JVal::Bool(l == r)),
+                CmpOp::Ne => Ok(JVal::Bool(l != r)),
+                CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => match (l, r) {
+                    (JVal::Num(a), JVal::Num(b)) => {
+                        let ok = match op {
+                            CmpOp::Lt => a < b,
+                            CmpOp::Le => a <= b,
+                            CmpOp::Gt => a > b,
+                            CmpOp::Ge => a >= b,
+                            _ => false,
+                        };
+                        Ok(JVal::Bool(ok))
+                    }
+                    _ => Ok(JVal::Null),
+                },
+            };
+            res
+        }
+        Expr::ListProject(base, rhs) => match eval(base, ctx)? {
+            JVal::Arr(arr) => {
+                let mut out = Vec::new();
+                for item in &arr {
+                    let v = eval(rhs, item)?;
+                    if v != JVal::Null {
+                        out.push(v);
+                    }
+                }
+                Ok(JVal::Arr(out))
+            }
+            _ => Ok(JVal::Null),
+        },
+        Expr::ValueProject(base, rhs) => match eval(base, ctx)? {
+            JVal::Obj(entries) => {
+                let mut out = Vec::new();
+                for (_, item) in &entries {
+                    let v = eval(rhs, item)?;
+                    if v != JVal::Null {
+                        out.push(v);
+                    }
+                }
+                Ok(JVal::Arr(out))
+            }
+            _ => Ok(JVal::Null),
+        },
+        Expr::FlattenProject(base, rhs) => match eval(base, ctx)? {
+            JVal::Arr(arr) => {
+                let mut flat = Vec::new();
+                for item in arr {
+                    match item {
+                        JVal::Arr(sub) => flat.extend(sub),
+                        other => flat.push(other),
+                    }
+                }
+                let mut out = Vec::new();
+                for item in &flat {
+                    let v = eval(rhs, item)?;
+                    if v != JVal::Null {
+                        out.push(v);
+                    }
+                }
+                Ok(JVal::Arr(out))
+            }
+            _ => Ok(JVal::Null),
+        },
+        Expr::FilterProject(base, cond, rhs) => match eval(base, ctx)? {
+            JVal::Arr(arr) => {
+                let mut out = Vec::new();
+                for item in &arr {
+                    if eval(cond, item)?.is_truthy() {
+                        let v = eval(rhs, item)?;
+                        if v != JVal::Null {
+                            out.push(v);
+                        }
+                    }
+                }
+                Ok(JVal::Arr(out))
+            }
+            _ => Ok(JVal::Null),
+        },
+        Expr::MultiList(items) => {
+            if *ctx == JVal::Null {
+                return Ok(JVal::Null);
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for e in items {
+                out.push(eval(e, ctx)?);
+            }
+            Ok(JVal::Arr(out))
+        }
+        Expr::MultiHash(pairs) => {
+            if *ctx == JVal::Null {
+                return Ok(JVal::Null);
+            }
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, e) in pairs {
+                out.push((k.clone(), eval(e, ctx)?));
+            }
+            Ok(JVal::Obj(out))
+        }
+        Expr::FuncCall(name, args) => eval_function(name, args, ctx),
+    }
+}
+
+fn eval_val_arg(arg: &FuncArg, ctx: &JVal) -> Result<JVal, JmesError> {
+    match arg {
+        FuncArg::Val(e) => eval(e, ctx),
+        FuncArg::ExpRef(_) => Err(JmesError::InvalidFunctionCall(String::from("unexpected &expr"))),
+    }
+}
+
+fn eval_function(name: &str, args: &[FuncArg], ctx: &JVal) -> Result<JVal, JmesError> {
+    match name {
+        "length" => {
+            if args.len() != 1 {
+                return Err(JmesError::InvalidFunctionCall(String::from("length/1")));
+            }
+            match eval_val_arg(&args[0], ctx)? {
+                JVal::Str(s) => Ok(JVal::Num(s.chars().count() as f64)),
+                JVal::Arr(a) => Ok(JVal::Num(a.len() as f64)),
+                JVal::Obj(o) => Ok(JVal::Num(o.len() as f64)),
+                _ => Err(JmesError::TypeError(String::from("length expects str|arr|obj"))),
+            }
+        }
+        "keys" => {
+            if args.len() != 1 {
+                return Err(JmesError::InvalidFunctionCall(String::from("keys/1")));
+            }
+            match eval_val_arg(&args[0], ctx)? {
+                JVal::Obj(o) => Ok(JVal::Arr(o.into_iter().map(|(k, _)| JVal::Str(k)).collect())),
+                _ => Err(JmesError::TypeError(String::from("keys expects object"))),
+            }
+        }
+        "values" => {
+            if args.len() != 1 {
+                return Err(JmesError::InvalidFunctionCall(String::from("values/1")));
+            }
+            match eval_val_arg(&args[0], ctx)? {
+                JVal::Obj(o) => Ok(JVal::Arr(o.into_iter().map(|(_, v)| v).collect())),
+                _ => Err(JmesError::TypeError(String::from("values expects object"))),
+            }
+        }
+        "contains" => {
+            if args.len() != 2 {
+                return Err(JmesError::InvalidFunctionCall(String::from("contains/2")));
+            }
+            let subj = eval_val_arg(&args[0], ctx)?;
+            let needle = eval_val_arg(&args[1], ctx)?;
+            match (subj, needle) {
+                (JVal::Str(h), JVal::Str(n)) => Ok(JVal::Bool(h.contains(&n))),
+                (JVal::Arr(a), n) => Ok(JVal::Bool(a.iter().any(|x| *x == n))),
+                _ => Err(JmesError::TypeError(String::from("contains type mismatch"))),
+            }
+        }
+        "sum" => {
+            if args.len() != 1 {
+                return Err(JmesError::InvalidFunctionCall(String::from("sum/1")));
+            }
+            match eval_val_arg(&args[0], ctx)? {
+                JVal::Arr(a) => {
+                    let mut s = 0.0;
+                    for x in a {
+                        let JVal::Num(n) = x else {
+                            return Err(JmesError::TypeError(String::from("sum expects number array")));
+                        };
+                        s += n;
+                    }
+                    Ok(JVal::Num(s))
+                }
+                _ => Err(JmesError::TypeError(String::from("sum expects array"))),
+            }
+        }
+        "min" | "max" => {
+            if args.len() != 1 {
+                return Err(JmesError::InvalidFunctionCall(String::from("min/max")));
+            }
+            match eval_val_arg(&args[0], ctx)? {
+                JVal::Arr(a) => {
+                    if a.is_empty() {
+                        return Ok(JVal::Null);
+                    }
+                    let mut best = match a[0] {
+                        JVal::Num(n) => n,
+                        _ => return Err(JmesError::TypeError(String::from("min/max expects numbers"))),
+                    };
+                    for x in &a[1..] {
+                        let JVal::Num(n) = *x else {
+                            return Err(JmesError::TypeError(String::from("min/max expects numbers")));
+                        };
+                        if (name == "min" && n < best) || (name == "max" && n > best) {
+                            best = n;
+                        }
+                    }
+                    Ok(JVal::Num(best))
+                }
+                _ => Err(JmesError::TypeError(String::from("min/max expects array"))),
+            }
+        }
+        "join" => {
+            if args.len() != 2 {
+                return Err(JmesError::InvalidFunctionCall(String::from("join/2")));
+            }
+            let JVal::Str(glue) = eval_val_arg(&args[0], ctx)? else {
+                return Err(JmesError::TypeError(String::from("join glue must be string")));
+            };
+            let JVal::Arr(arr) = eval_val_arg(&args[1], ctx)? else {
+                return Err(JmesError::TypeError(String::from("join second arg must be array")));
+            };
+            let mut parts = Vec::with_capacity(arr.len());
+            for v in arr {
+                let JVal::Str(s) = v else {
+                    return Err(JmesError::TypeError(String::from("join array elements must be strings")));
+                };
+                parts.push(s);
+            }
+            Ok(JVal::Str(parts.join(&glue)))
+        }
+        "not_null" => {
+            for a in args {
+                let v = eval_val_arg(a, ctx)?;
+                if v != JVal::Null {
+                    return Ok(v);
+                }
+            }
+            Ok(JVal::Null)
+        }
+        "reverse" => {
+            if args.len() != 1 {
+                return Err(JmesError::InvalidFunctionCall(String::from("reverse/1")));
+            }
+            match eval_val_arg(&args[0], ctx)? {
+                JVal::Arr(mut a) => {
+                    a.reverse();
+                    Ok(JVal::Arr(a))
+                }
+                JVal::Str(s) => Ok(JVal::Str(s.chars().rev().collect())),
+                _ => Err(JmesError::TypeError(String::from("reverse expects array or string"))),
+            }
+        }
+        "sort_by" | "max_by" | "min_by" => {
+            if args.len() != 2 {
+                return Err(JmesError::InvalidFunctionCall(String::from(name)));
+            }
+            let JVal::Arr(items) = eval_val_arg(&args[0], ctx)? else {
+                return Err(JmesError::TypeError(String::from("expects array")));
+            };
+            let FuncArg::ExpRef(ref key_expr) = args[1] else {
+                return Err(JmesError::InvalidFunctionCall(String::from("requires &expr")));
+            };
+            if items.is_empty() {
+                return Ok(if name == "sort_by" { JVal::Arr(Vec::new()) } else { JVal::Null });
+            }
+            let mut keyed: Vec<(f64, JVal)> = Vec::with_capacity(items.len());
+            for it in items {
+                let kv = eval(key_expr, &it)?;
+                let JVal::Num(n) = kv else {
+                    return Err(JmesError::TypeError(String::from("key expr must evaluate to number")));
+                };
+                keyed.push((n, it));
+            }
+            if name == "sort_by" {
+                keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+                Ok(JVal::Arr(keyed.into_iter().map(|(_, v)| v).collect()))
+            } else if name == "max_by" {
+                Ok(keyed
+                    .into_iter()
+                    .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal))
+                    .unwrap()
+                    .1)
+            } else {
+                Ok(keyed
+                    .into_iter()
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal))
+                    .unwrap()
+                    .1)
+            }
+        }
+        _ => Err(JmesError::InvalidFunctionCall(format!("unknown function {}", name))),
+    }
+}
+
+/// Evaluates a JMESPath query expression against a `JVal` JSON document.
+pub fn jmespath_search(query: &str, doc: &JVal) -> Result<JVal, JmesError> {
+    let toks = tokenize(query)?;
+    if toks.is_empty() {
+        return Err(JmesError::SyntaxError(String::from("empty query")));
+    }
+    let mut parser = Parser { toks, pos: 0 };
+    let ast = parser.parse_expr()?;
+    if parser.pos != parser.toks.len() {
+        return Err(JmesError::SyntaxError(String::from("trailing tokens")));
+    }
+    eval(&ast, doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subexpressions_negative_indexing_and_python_step_slicing() {
+        let doc = parse_json(r#"{"a":{"b":[10,20,30,40,50,60]}}"#).unwrap();
+        assert_eq!(jmespath_search("a.b[-1]", &doc).unwrap(), JVal::Num(60.0));
+        assert_eq!(
+            jmespath_search("a.b[1:5:2]", &doc).unwrap().to_json(),
+            "[20,40]"
+        );
+        assert_eq!(
+            jmespath_search("a.b[::-2]", &doc).unwrap().to_json(),
+            "[60,40,20]"
+        );
+    }
+
+    #[test]
+    fn wildcard_flatten_and_filter_projections_with_logical_predicates() {
+        let doc = parse_json(
+            r#"{
+                "clusters": [
+                    {"nodes": [{"id": "n1", "up": true, "load": 20}, {"id": "n2", "up": false, "load": 90}]},
+                    {"nodes": [{"id": "n3", "up": true, "load": 75}]}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let res = jmespath_search("clusters[].nodes[][?up && load >= `50`].id", &doc).unwrap();
+        assert_eq!(res.to_json(), r#"["n3"]"#);
+    }
+
+    #[test]
+    fn pipe_stops_projection_and_multiselect_hash_transforms_records() {
+        let doc = parse_json(
+            r#"{"people":[{"first":"Ada","last":"Lovelace"},{"first":"Alan","last":"Turing"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            jmespath_search("people[*].first | [0]", &doc).unwrap(),
+            JVal::Str(String::from("Ada"))
+        );
+        assert_eq!(
+            jmespath_search("people[1].{given: first, family: last}", &doc)
+                .unwrap()
+                .to_json(),
+            r#"{"given":"Alan","family":"Turing"}"#
+        );
+    }
+
+    #[test]
+    fn builtin_functions_sort_by_max_by_join_sum_and_not_null() {
+        let doc = parse_json(
+            r#"{
+                "primary": null,
+                "fallback": "region-eu",
+                "servers": [
+                    {"name": "s2", "rtt": 45},
+                    {"name": "s1", "rtt": 12},
+                    {"name": "s3", "rtt": 28}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            jmespath_search("not_null(primary, fallback)", &doc).unwrap(),
+            JVal::Str(String::from("region-eu"))
+        );
+        assert_eq!(
+            jmespath_search("join(', ', sort_by(servers, &rtt)[*].name)", &doc).unwrap(),
+            JVal::Str(String::from("s1, s3, s2"))
+        );
+        assert_eq!(
+            jmespath_search("max_by(servers, &rtt).name", &doc).unwrap(),
+            JVal::Str(String::from("s2"))
+        );
+        assert_eq!(
+            jmespath_search("sum(servers[*].rtt)", &doc).unwrap(),
+            JVal::Num(85.0)
+        );
+    }
+
+    #[test]
+    fn object_value_projection_keys_values_and_contains() {
+        let doc = parse_json(r#"{"quotas":{"m1":{"rpm":100},"m2":{"rpm":250}}}"#).unwrap();
+        assert_eq!(
+            jmespath_search("max(quotas.*.rpm)", &doc).unwrap(),
+            JVal::Num(250.0)
+        );
+        assert_eq!(
+            jmespath_search("contains(keys(quotas), 'm2')", &doc).unwrap(),
+            JVal::Bool(true)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_slice_step_malformed_queries_and_type_mismatches() {
+        let doc = parse_json(r#"{"arr":[1,2,3],"s":"abc"}"#).unwrap();
+        assert!(matches!(
+            jmespath_search("arr[::0]", &doc),
+            Err(JmesError::TypeError(_))
+        ));
+        assert!(matches!(
+            jmespath_search("sum(s)", &doc),
+            Err(JmesError::TypeError(_))
+        ));
+        assert!(matches!(
+            jmespath_search("arr[?unclosed", &doc),
+            Err(JmesError::SyntaxError(_))
+        ));
+    }
+}

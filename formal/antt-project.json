@@ -1,0 +1,6 @@
+{
+  "name": "rattle_jmespath_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

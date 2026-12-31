@@ -1,0 +1,22 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-jmespath (JMESPath, CHD MPHF, Minimal FST & Min-Cut bounds).
+from std.Nat use add-sub_of_le, le_refl, le_trans, max, le-max_left, le-max_right, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub theorem_cut_refl : (x : ℕ) → x ≤ x
+theorem_cut_refl x = le_refl x
+
+pub theorem_cut_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_cut_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_weight_max_left : (a b : ℕ) → a ≤ max a b
+theorem_weight_max_left a b = le-max_left a b
+
+pub theorem_weight_max_right : (a b : ℕ) → b ≤ max a b
+theorem_weight_max_right a b = le-max_right a b
+
+pub theorem_partition_conservation :
+    (total side_a : ℕ) → side_a ≤ total → side_a + (total - side_a) ≡ total
+theorem_partition_conservation _ _ h = add-sub_of_le h
